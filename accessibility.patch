@@ -1,0 +1,1357 @@
+diff --git a/android/app/build.gradle b/android/app/build.gradle
+index a83ba38..fa2a510 100644
+--- a/android/app/build.gradle
++++ b/android/app/build.gradle
+@@ -18,7 +18,8 @@ android {
+     buildToolsVersion rootProject.ext.buildToolsVersion
+ 
+     defaultConfig {
+-        applicationId 'org.jitsi.meet'
++        // Mohamed Mamdouh's own app id.
++        applicationId 'com.mohamed.mamdouh.meet'
+         versionCode vcode
+         versionName project.appVersion
+ 
+@@ -26,7 +27,7 @@ android {
+         targetSdkVersion rootProject.ext.targetSdkVersion
+ 
+         ndk {
+-            abiFilters 'armeabi-v7a', 'arm64-v8a', 'x86', 'x86_64'
++            abiFilters 'arm64-v8a'
+         }
+ 
+         externalNativeBuild {
+@@ -54,9 +55,11 @@ android {
+             applicationIdSuffix ".debug"
+         }
+         release {
+-            // Uncomment the following line for signing a test release build.
+-            // signingConfig signingConfigs.debug
+-            minifyEnabled true
++            // Personal accessibility build: sign with the debug keystore so the
++            // APK installs on a device without a release key, and skip R8 so the
++            // JS bridge and the accessibility middleware are never stripped.
++            signingConfig signingConfigs.debug
++            minifyEnabled false
+             proguardFiles getDefaultProguardFile('proguard-android.txt'), 'proguard-rules-release.pro'
+             buildConfigField "boolean", "GOOGLE_SERVICES_ENABLED", "${googleServicesEnabled}"
+             buildConfigField "boolean", "LIBRE_BUILD", "${rootProject.ext.libreBuild}"
+diff --git a/react/features/app/middlewares.native.ts b/react/features/app/middlewares.native.ts
+index cc9f817..7fbf1e9 100644
+--- a/react/features/app/middlewares.native.ts
++++ b/react/features/app/middlewares.native.ts
+@@ -1,3 +1,4 @@
++import '../base/accessibility/middleware.native';
+ import '../base/config/middleware';
+ import '../custom-panel/middleware.native';
+ import '../dynamic-branding/middleware';
+diff --git a/react/features/base/accessibility/middleware.native.ts b/react/features/base/accessibility/middleware.native.ts
+new file mode 100755
+new file mode 100644
+--- /dev/null
++++ b/react/features/base/accessibility/middleware.native.ts
+@@ -0,0 +1,349 @@
++import i18next from 'i18next';
++import { AccessibilityInfo } from 'react-native';
++
++import { ADD_MESSAGE } from '../../chat/actionTypes';
++import { KNOCKING_PARTICIPANT_ARRIVED_OR_UPDATED, SET_KNOCKING_STATE } from '../../lobby/actionTypes';
++import { PUSH_REACTIONS } from '../../reactions/actionTypes';
++import { SET_AUDIO_MUTED, SET_VIDEO_MUTED } from '../media/actionTypes';
++import {
++    KICK_PARTICIPANT,
++    LOCAL_PARTICIPANT_RAISE_HAND,
++    MUTE_REMOTE_PARTICIPANT,
++    PARTICIPANT_JOINED,
++    PARTICIPANT_LEFT,
++    PARTICIPANT_UPDATED,
++    RAISE_HAND_UPDATED
++} from '../participants/actionTypes';
++import MiddlewareRegistry from '../redux/MiddlewareRegistry';
++import { TRACK_ADDED, TRACK_REMOVED } from '../tracks/actionTypes';
++
++/**
++ * Spoken announcements for screen reader users (TalkBack / VoiceOver).
++ *
++ * Jitsi Meet's native app has no live announcements, so a blind participant
++ * cannot tell when somebody joins, leaves, mutes, shares their screen or sends
++ * a chat message. This middleware turns those events into TalkBack
++ * announcements in the language the app is currently using.
++ */
++const STRINGS: Record<string, Record<string, string>> = {
++    ar: {
++        camOff: 'الكاميرا مقفولة',
++        camOn: 'الكاميرا شغالة',
++        joined: 'انضم {name} للاجتماع',
++        knock: 'فيه طلب انضمام جديد: {name}',
++        iKicked: 'طردت {name} من الاجتماع',
++        iMuted: 'كتمت {name}',
++        mutedRemote: '{name} اتكتم',
++        raiseOwn: 'إيدك مرفوعة',
++        raised: '{name} رفع إيده',
++        reaction: 'تفاعل: {name}',
++        reaction_boo: 'رفض',
++        reaction_clap: 'تصفيق',
++        reaction_laugh: 'ضحك',
++        reaction_like: 'إعجاب',
++        reaction_love: 'حب',
++        reaction_silence: 'سكوت',
++        reaction_surprised: 'اندهاش',
++        unmutedRemote: '{name} فتح المايك',
++        knocking: 'في انتظار موافقة اللي بدأ الاجتماع',
++        left: 'خرج {name} من الاجتماع',
++        micMuted: 'الميكروفون مكتوم',
++        micUnmuted: 'الميكروفون شغال',
++        newMessage: 'رسالة جديدة من {name}',
++        sharing: '{name} بيشارك الشاشة',
++        sharingStopped: 'مشاركة الشاشة وقفت',
++        someone: 'مشارك'
++    },
++    en: {
++        camOff: 'Camera off',
++        camOn: 'Camera on',
++        joined: '{name} joined the meeting',
++        knock: 'Join request from {name}',
++        iKicked: 'You removed {name} from the meeting',
++        iMuted: 'You muted {name}',
++        mutedRemote: '{name} was muted',
++        raiseOwn: 'Your hand is raised',
++        raised: '{name} raised their hand',
++        reaction: 'Reaction: {name}',
++        reaction_boo: 'thumbs down',
++        reaction_clap: 'applause',
++        reaction_laugh: 'laughter',
++        reaction_like: 'thumbs up',
++        reaction_love: 'heart',
++        reaction_silence: 'silence',
++        reaction_surprised: 'surprise',
++        unmutedRemote: '{name} a activé son micro',
++        unmutedRemote: '{name} unmuted',
++        knocking: 'Waiting for the host to let you in',
++        left: '{name} left the meeting',
++        micMuted: 'Microphone muted',
++        micUnmuted: 'Microphone unmuted',
++        newMessage: 'New message from {name}',
++        sharing: '{name} is sharing their screen',
++        sharingStopped: 'Screen sharing stopped',
++        someone: 'A participant'
++    },
++    fr: {
++        camOff: 'Caméra désactivée',
++        camOn: 'Caméra activée',
++        joined: '{name} a rejoint la réunion',
++        knock: 'Demande d’adhésion de {name}',
++        iKicked: 'Vous avez retiré {name} de la réunion',
++        iMuted: 'Vous avez coupé {name}',
++        mutedRemote: '{name} a été coupé',
++        raiseOwn: 'Votre main est levée',
++        raised: '{name} a levé la main',
++        reaction: 'Réaction : {name}',
++        reaction_boo: 'pouce vers le bas',
++        reaction_clap: 'applaudissements',
++        reaction_laugh: 'rires',
++        reaction_like: 'pouce vers le haut',
++        reaction_love: 'cœur',
++        reaction_silence: 'silence',
++        reaction_surprised: 'surprise',
++        knocking: 'En attente de l’hôte',
++        left: '{name} a quitté la réunion',
++        micMuted: 'Microphone coupé',
++        micUnmuted: 'Microphone activé',
++        newMessage: 'Nouveau message de {name}',
++        sharing: '{name} partage son écran',
++        sharingStopped: 'Le partage d’écran est terminé',
++        someone: 'Un participant'
++    }
++};
++
++// Last known microphone state per participant, used to announce changes.
++const _muteCache: Record<string, boolean> = {};
++
++let _lastText = '';
++let _lastTime = 0;
++
++/**
++ * Returns the announcement strings for the current app language.
++ *
++ * @returns {Object}
++ */
++function _getStrings() {
++    const language = (i18next.language || 'en').toLowerCase().substring(0, 2);
++
++    return STRINGS[language] || STRINGS.en;
++}
++
++/**
++ * Replaces the {name} placeholder.
++ *
++ * @param {string} template - The template.
++ * @param {string} name - The participant name.
++ * @returns {string}
++ */
++function _format(template: string, name: string) {
++    return template.replace('{name}', name);
++}
++
++/**
++ * Speaks a short announcement, ignoring an immediate repeat of the same text.
++ *
++ * @param {string} text - What to announce.
++ * @returns {void}
++ */
++function _announce(text: string) {
++    if (!text) {
++        return;
++    }
++
++    const now = Date.now();
++
++    if (text === _lastText && now - _lastTime < 1500) {
++        return;
++    }
++
++    _lastText = text;
++    _lastTime = now;
++
++    try {
++        AccessibilityInfo.announceForAccessibility(text);
++    } catch (e) {
++        // Never let an announcement break the meeting.
++    }
++}
++
++/**
++ * Resolves a participant's display name from the redux state.
++ *
++ * @param {Object} state - The redux state.
++ * @param {string} id - The participant id.
++ * @param {Object} participant - A participant object, when the action has one.
++ * @returns {string}
++ */
++function _getParticipantName(state: any, id?: string, participant?: any) {
++    const strings = _getStrings();
++    const candidates = [];
++
++    if (participant) {
++        candidates.push(participant);
++    }
++
++    const participants = state['features/base/participants'] || {};
++    const remote = participants.remote || [];
++
++    if (id && remote.length) {
++        const found = remote.find((p: any) => p && p.id === id);
++
++        if (found) {
++            candidates.push(found);
++        }
++    }
++
++    if (id && participants.local && participants.local.id === id) {
++        candidates.push(participants.local);
++    }
++
++    for (const candidate of candidates) {
++        if (candidate && (candidate.name || candidate.displayName)) {
++            return candidate.name || candidate.displayName;
++        }
++    }
++
++    return strings.someone;
++}
++
++/**
++ * Turns a redux action into an announcement.
++ *
++ * @param {Object} action - The redux action.
++ * @param {Object} state - The redux state after the action was reduced.
++ * @returns {void}
++ */
++function _announceForAction(action: any, state: any) {
++    const strings = _getStrings();
++
++    switch (action.type) {
++    case PARTICIPANT_JOINED: {
++        const participant = action.participant;
++
++        if (participant && !participant.local && !participant.fakeParticipant) {
++            if (typeof participant.audioMuted === 'boolean') {
++                _muteCache[participant.id] = participant.audioMuted;
++            }
++            _announce(_format(strings.joined, _getParticipantName(state, participant.id, participant)));
++        }
++        break;
++    }
++    case PARTICIPANT_LEFT: {
++        const participant = action.participant;
++
++        if (participant && !participant.local) {
++            _announce(_format(strings.left, _getParticipantName(state, participant.id, participant)));
++        }
++        break;
++    }
++    case KNOCKING_PARTICIPANT_ARRIVED_OR_UPDATED: {
++        const knocking = action.participant || {};
++
++        _announce(_format(strings.knock, knocking.name || strings.someone));
++        break;
++    }
++    case SET_KNOCKING_STATE:
++        if (action.knocking) {
++            _announce(strings.knocking);
++        }
++        break;
++    case LOCAL_PARTICIPANT_RAISE_HAND:
++        _announce(strings.raiseOwn);
++        break;
++    case RAISE_HAND_UPDATED: {
++        const participant = action.participant;
++
++        if (participant && !participant.local && participant.raisedHand) {
++            _announce(_format(strings.raised, participant.name || strings.someone));
++        }
++        break;
++    }
++    case PUSH_REACTIONS: {
++        const keys = Array.isArray(action.reactions) ? action.reactions : [];
++        const names = keys
++            .map((key: string) => strings[`reaction_${key}`])
++            .filter(Boolean);
++
++        if (names.length) {
++            _announce(_format(strings.reaction, names.join(', ')));
++        }
++        break;
++    }
++    case MUTE_REMOTE_PARTICIPANT:
++        _announce(_format(strings.iMuted, _getParticipantName(state, action.id)));
++        break;
++    case KICK_PARTICIPANT:
++        _announce(_format(strings.iKicked, _getParticipantName(state, action.id)));
++        break;
++    case PARTICIPANT_UPDATED: {
++        const participant = action.participant;
++
++        if (participant && !participant.local && typeof participant.audioMuted === 'boolean') {
++            const previous = _muteCache[participant.id];
++
++            if (previous !== undefined && previous !== participant.audioMuted) {
++                _announce(_format(
++                    participant.audioMuted ? strings.mutedRemote : strings.unmutedRemote,
++                    participant.name || strings.someone));
++            }
++            _muteCache[participant.id] = participant.audioMuted;
++        }
++        break;
++    }
++    case SET_AUDIO_MUTED:
++        _announce(action.muted ? strings.micMuted : strings.micUnmuted);
++        break;
++    case SET_VIDEO_MUTED:
++        _announce(action.muted ? strings.camOff : strings.camOn);
++        break;
++    case TRACK_ADDED: {
++        const track = action.track;
++
++        if (track && !track.local && track.videoType === 'desktop') {
++            _announce(_format(strings.sharing, _getParticipantName(state, track.participantId)));
++        }
++        break;
++    }
++    case TRACK_REMOVED: {
++        const track = action.track;
++
++        if (track && !track.local && track.videoType === 'desktop') {
++            _announce(strings.sharingStopped);
++        }
++        break;
++    }
++    case ADD_MESSAGE: {
++        const message = action.message;
++
++        if (message && message.message) {
++            // Reactions are announced on their own, do not read them as chat.
++            if (!/[A-Za-z\u0600-\u06FF0-9]/.test(message.message)) {
++                break;
++            }
++
++            const local = (state['features/base/participants'] || {}).local;
++            const sender = message.displayName || strings.someone;
++
++            // Skip our own messages coming back from the conference.
++            if (local && local.name && local.name === sender) {
++                break;
++            }
++            _announce(_format(strings.newMessage, sender));
++        }
++        break;
++    }
++    }
++}
++
++MiddlewareRegistry.register(({ getState }) => next => action => {
++    const result = next(action);
++
++    try {
++        _announceForAction(action, getState());
++    } catch (e) {
++        // Announcements must never break the app.
++    }
++
++    return result;
++});
+diff --git a/react/features/settings/components/native/DeveloperSection.tsx b/react/features/settings/components/native/DeveloperSection.tsx
+new file mode 100755
+new file mode 100644
+--- /dev/null
++++ b/react/features/settings/components/native/DeveloperSection.tsx
+@@ -0,0 +1,118 @@
++import React, { useCallback } from 'react';
++import { Linking, StyleSheet, Text, TouchableHighlight, View } from 'react-native';
++
++import i18next from '../../../base/i18n/i18next';
++
++/**
++ * WhatsApp group of the app's developer.
++ */
++const DEVELOPER_GROUP_URL = 'https://chat.whatsapp.com/GTo8RRlH9JD0DibbkBCNIt';
++
++/**
++ * Strings for the developer section, in the languages this build ships.
++ */
++const STRINGS: Record<string, Record<string, string>> = {
++    ar: {
++        developer: 'المطور: محمد ممدوح',
++        group: 'جروب المطور على واتساب',
++        groupHint: 'بيفتح واتساب على جروب المطور',
++        title: 'المطور'
++    },
++    en: {
++        developer: 'Developer: Mohamed Mamdouh',
++        group: 'Developer group on WhatsApp',
++        groupHint: 'Opens WhatsApp on the developer group',
++        title: 'Developer'
++    },
++    fr: {
++        developer: 'Développeur : Mohamed Mamdouh',
++        group: 'Groupe du développeur sur WhatsApp',
++        groupHint: 'Ouvre WhatsApp sur le groupe du développeur',
++        title: 'Développeur'
++    }
++};
++
++/**
++ * Returns the strings for the current app language.
++ *
++ * @returns {Object}
++ */
++function _getStrings() {
++    const language = (i18next.language || 'en').toLowerCase().substring(0, 2);
++
++    return STRINGS[language] || STRINGS.en;
++}
++
++/**
++ * Developer card shown at the bottom of the settings screen: who made the app
++ * and a one tap button that opens the developer's WhatsApp group.
++ *
++ * @returns {React$Element}
++ */
++const DeveloperSection = () => {
++    const strings = _getStrings();
++
++    const onOpenGroup = useCallback(() => {
++        Linking.openURL(DEVELOPER_GROUP_URL)
++            .catch(() => {
++                // Nothing useful to do if no browser / WhatsApp is available.
++            });
++    }, []);
++
++    return (
++        <View style = { styles.container }>
++            <Text
++                accessibilityRole = 'header'
++                style = { styles.title }>
++                { strings.title }
++            </Text>
++            <Text style = { styles.developer }>
++                { strings.developer }
++            </Text>
++            <TouchableHighlight
++                accessibilityHint = { strings.groupHint }
++                accessibilityLabel = { strings.group }
++                accessibilityRole = 'button'
++                onPress = { onOpenGroup }
++                style = { styles.button }
++                underlayColor = '#d0d0d0'>
++                <Text style = { styles.buttonText }>
++                    { strings.group }
++                </Text>
++            </TouchableHighlight>
++        </View>
++    );
++};
++
++const styles = StyleSheet.create({
++    button: {
++        alignItems: 'center',
++        borderRadius: 8,
++        borderWidth: 1,
++        borderColor: '#1a73e8',
++        marginTop: 8,
++        paddingHorizontal: 12,
++        paddingVertical: 14
++    },
++    buttonText: {
++        color: '#1a73e8',
++        fontSize: 16,
++        fontWeight: 'bold'
++    },
++    container: {
++        paddingHorizontal: 16,
++        paddingVertical: 12
++    },
++    developer: {
++        fontSize: 16,
++        marginBottom: 4,
++        marginTop: 4
++    },
++    title: {
++        fontSize: 14,
++        fontWeight: 'bold',
++        opacity: 0.7
++    }
++});
++
++export default DeveloperSection;
+diff --git a/react/features/settings/components/native/MeetToolsSection.tsx b/react/features/settings/components/native/MeetToolsSection.tsx
+new file mode 100755
+new file mode 100644
+--- /dev/null
++++ b/react/features/settings/components/native/MeetToolsSection.tsx
+@@ -0,0 +1,180 @@
++import React, { useCallback } from 'react';
++import { Share, StyleSheet, Text, TouchableHighlight, View } from 'react-native';
++import { useDispatch, useStore, useSelector } from 'react-redux';
++
++import { IReduxState } from '../../../app/types';
++import { getInviteURL } from '../../../base/connection/functions';
++import i18next from '../../../base/i18n/i18next';
++import { updateSettings } from '../../../base/settings/actions';
++import Switch from '../../../base/ui/components/native/Switch';
++
++/**
++ * Strings for the meeting tools section, in the languages this build ships.
++ */
++const STRINGS: Record<string, Record<string, string>> = {
++    ar: {
++        noiseHint: 'بيقلل صوت الخلفية والوشوشة',
++        noiseOff: 'عزل الضوضاء: مقفول',
++        noiseOn: 'عزل الضوضاء: مفتوح',
++        share: 'مشاركة لينك الاجتماع',
++        shareFailed: 'مقدرتش أطلع لينك الاجتماع',
++        shareHint: 'بيفتح قايمة المشاركة عشان تبعت اللينك لأي حد',
++        title: 'أدوات الاجتماع'
++    },
++    en: {
++        noiseHint: 'Reduces background noise',
++        noiseOff: 'Noise suppression: off',
++        noiseOn: 'Noise suppression: on',
++        share: 'Share meeting link',
++        shareFailed: 'Could not get the meeting link',
++        shareHint: 'Opens the share sheet with the meeting link',
++        title: 'Meeting tools'
++    },
++    fr: {
++        noiseHint: 'Réduit le bruit de fond',
++        noiseOff: 'Suppression du bruit : désactivée',
++        noiseOn: 'Suppression du bruit : activée',
++        share: 'Partager le lien de la réunion',
++        shareFailed: 'Impossible d’obtenir le lien de la réunion',
++        shareHint: 'Ouvre le menu de partage avec le lien de la réunion',
++        title: 'Outils de réunion'
++    }
++};
++
++/**
++ * Returns the strings for the current app language.
++ *
++ * @returns {Object}
++ */
++function _getStrings() {
++    const language = (i18next.language || 'en').toLowerCase().substring(0, 2);
++
++    return STRINGS[language] || STRINGS.en;
++}
++
++/**
++ * Meeting tools for the settings screen: a noise suppression switch that is
++ * applied the next time the microphone track is created, and a one tap share
++ * button for the meeting link.
++ *
++ * @returns {React$Element}
++ */
++const MeetToolsSection = () => {
++    const dispatch = useDispatch();
++    const store = useStore();
++    const strings = _getStrings();
++
++    const userSelectedAudioSettings = useSelector((state: IReduxState) =>
++        state['features/base/settings'].userSelectedAudioSettings);
++
++    // Noise suppression is on unless the user (or the server config) turned it off.
++    const noiseSuppressionOn = userSelectedAudioSettings?.noiseSuppression !== false;
++
++    const onNoiseSuppressionToggled = useCallback((enabled?: boolean) => {
++        dispatch(updateSettings({
++            userSelectedAudioSettings: {
++                ...userSelectedAudioSettings,
++                noiseSuppression: Boolean(enabled)
++            }
++        }));
++    }, [ dispatch, userSelectedAudioSettings ]);
++
++    const onShareLink = useCallback(() => {
++        let url = '';
++
++        try {
++            url = getInviteURL(store.getState());
++        } catch (e) {
++            url = '';
++        }
++
++        if (!url) {
++            return;
++        }
++
++        Share.share({ message: url })
++            .catch(() => {
++                // The user dismissed the share sheet, nothing to do.
++            });
++    }, [ store ]);
++
++    return (
++        <View style = { styles.container }>
++            <Text
++                accessibilityRole = 'header'
++                style = { styles.title }>
++                { strings.title }
++            </Text>
++            <View style = { styles.row }>
++                <View style = { styles.rowText }>
++                    <Text style = { styles.label }>
++                        { noiseSuppressionOn ? strings.noiseOn : strings.noiseOff }
++                    </Text>
++                    <Text style = { styles.hint }>
++                        { strings.noiseHint }
++                    </Text>
++                </View>
++                <Switch
++                    accessibilityLabel = { noiseSuppressionOn ? strings.noiseOn : strings.noiseOff }
++                    checked = { noiseSuppressionOn }
++                    onChange = { onNoiseSuppressionToggled } />
++            </View>
++            <TouchableHighlight
++                accessibilityHint = { strings.shareHint }
++                accessibilityLabel = { strings.share }
++                accessibilityRole = 'button'
++                onPress = { onShareLink }
++                style = { styles.button }
++                underlayColor = '#d0d0d0'>
++                <Text style = { styles.buttonText }>
++                    { strings.share }
++                </Text>
++            </TouchableHighlight>
++        </View>
++    );
++};
++
++const styles = StyleSheet.create({
++    button: {
++        alignItems: 'center',
++        borderColor: '#1a73e8',
++        borderRadius: 8,
++        borderWidth: 1,
++        marginTop: 12,
++        paddingHorizontal: 12,
++        paddingVertical: 14
++    },
++    buttonText: {
++        color: '#1a73e8',
++        fontSize: 16,
++        fontWeight: 'bold'
++    },
++    container: {
++        paddingHorizontal: 16,
++        paddingVertical: 12
++    },
++    hint: {
++        fontSize: 13,
++        opacity: 0.7
++    },
++    label: {
++        fontSize: 16
++    },
++    row: {
++        alignItems: 'center',
++        flexDirection: 'row',
++        justifyContent: 'space-between',
++        marginTop: 8
++    },
++    rowText: {
++        flexShrink: 1,
++        paddingRight: 12
++    },
++    title: {
++        fontSize: 14,
++        fontWeight: 'bold',
++        opacity: 0.7
++    }
++});
++
++export default MeetToolsSection;
+diff --git a/react/features/lecture-recording/functions.ts b/react/features/lecture-recording/functions.ts
+new file mode 100755
+new file mode 100644
+--- /dev/null
++++ b/react/features/lecture-recording/functions.ts
+@@ -0,0 +1,74 @@
++import { NativeModules } from 'react-native';
++
++import i18next from '../base/i18n/i18next';
++
++/**
++ * The native module that records the meeting on the device itself.
++ */
++export const LECTURE_RECORDER = NativeModules.LectureRecorder;
++
++/**
++ * Strings for the lecture recorder, in the languages this build ships.
++ */
++const STRINGS: Record<string, Record<string, string>> = {
++    ar: {
++        failed: 'مقدرتش أسجل، حاول تاني',
++        saved: 'التسجيل خلص واتحفظ في مجلد التنزيلات',
++        start: 'سجّل المحاضرة',
++        started: 'بدأ التسجيل، والصوت على السماعة',
++        stop: 'وقّف التسجيل',
++        unavailable: 'التسجيل مش متاح في النسخة دي'
++    },
++    en: {
++        failed: 'Recording failed, please try again',
++        saved: 'Recording saved in the Downloads folder',
++        start: 'Record the lecture',
++        started: 'Recording started, speaker is on',
++        stop: 'Stop recording',
++        unavailable: 'Recording is not available in this build'
++    },
++    fr: {
++        failed: 'L’enregistrement a échoué, réessayez',
++        saved: 'Enregistrement enregistré dans le dossier Téléchargements',
++        start: 'Enregistrer la conférence',
++        started: 'Enregistrement démarré, haut-parleur activé',
++        stop: 'Arrêter l’enregistrement',
++        unavailable: 'L’enregistrement n’est pas disponible dans cette version'
++    }
++};
++
++/**
++ * Recording state lives here, not in a component, because the overflow menu is
++ * unmounted when it closes while the recording keeps running.
++ */
++let _recording = false;
++
++/**
++ * Returns the strings for the current app language.
++ *
++ * @returns {Object}
++ */
++export function getLectureRecorderStrings() {
++    const language = (i18next.language || 'en').toLowerCase().substring(0, 2);
++
++    return STRINGS[language] || STRINGS.en;
++}
++
++/**
++ * Whether a recording is running right now.
++ *
++ * @returns {boolean}
++ */
++export function isLectureRecording() {
++    return _recording;
++}
++
++/**
++ * Sets the recording state.
++ *
++ * @param {boolean} recording - Whether a recording is running.
++ * @returns {void}
++ */
++export function setLectureRecording(recording: boolean) {
++    _recording = recording;
++}
+diff --git a/react/features/lecture-recording/components/native/LectureRecorderButton.tsx b/react/features/lecture-recording/components/native/LectureRecorderButton.tsx
+new file mode 100755
+new file mode 100644
+--- /dev/null
++++ b/react/features/lecture-recording/components/native/LectureRecorderButton.tsx
+@@ -0,0 +1,136 @@
++import React, { useCallback } from 'react';
++import { AccessibilityInfo, StyleSheet, Text, TouchableHighlight, View } from 'react-native';
++import { useSelector } from 'react-redux';
++
++import { IReduxState } from '../../../app/types';
++import { PARTICIPANT_ROLE } from '../../../base/participants/constants';
++import { getLocalParticipant } from '../../../base/participants/functions';
++
++import {
++    LECTURE_RECORDER,
++    getLectureRecorderStrings,
++    isLectureRecording,
++    setLectureRecording
++} from '../../functions';
++
++/**
++ * The type of the React {@code Component} props of {@link LectureRecorderButton}.
++ */
++interface IProps {
++
++    /**
++     * Callback to close the overflow menu.
++     */
++    afterClick?: Function;
++}
++
++/**
++ * Speaks a short message to the screen reader.
++ *
++ * @param {string} text - What to announce.
++ * @returns {void}
++ */
++function _announce(text: string) {
++    try {
++        AccessibilityInfo.announceForAccessibility(text);
++    } catch (e) {
++        // Announcements must never break the call.
++    }
++}
++
++/**
++ * One tap lecture recorder for the person who started the meeting: starts and
++ * stops a recording of the meeting on the device and saves it in Downloads.
++ *
++ * @param {IProps} props - The props of the component.
++ * @returns {React$Element}
++ */
++const LectureRecorderButton = ({ afterClick }: IProps) => {
++    const strings = getLectureRecorderStrings();
++    const localParticipant = useSelector((state: IReduxState) => getLocalParticipant(state));
++    const isModerator = localParticipant?.role === PARTICIPANT_ROLE.MODERATOR;
++    const recording = isLectureRecording();
++
++    const onPress = useCallback(() => {
++        if (!LECTURE_RECORDER) {
++            _announce(strings.unavailable);
++            afterClick?.();
++
++            return;
++        }
++
++        if (isLectureRecording()) {
++            LECTURE_RECORDER.stop()
++                .then((result: { name?: string; location?: string; }) => {
++                    setLectureRecording(false);
++                    _announce(`${strings.saved} ${result?.location || result?.name || ''}`);
++
++                    // Offer to share the file straight away.
++                    return LECTURE_RECORDER.share();
++                })
++                .catch(() => {
++                    setLectureRecording(false);
++                    _announce(strings.failed);
++                });
++        } else {
++            LECTURE_RECORDER.start()
++                .then(() => {
++                    setLectureRecording(true);
++                    _announce(strings.started);
++                })
++                .catch(() => {
++                    setLectureRecording(false);
++                    _announce(strings.failed);
++                });
++        }
++
++        afterClick?.();
++    }, [ afterClick, strings ]);
++
++    // Only the person who started the meeting records it.
++    if (!isModerator) {
++        return null;
++    }
++
++    return (
++        <TouchableHighlight
++            accessibilityHint = { strings.start }
++            accessibilityLabel = { recording ? strings.stop : strings.start }
++            accessibilityRole = 'button'
++            onPress = { onPress }
++            style = { styles.button }
++            underlayColor = '#d0d0d0'>
++            <View style = { styles.content }>
++                <Text style = { recording ? styles.stopText : styles.text }>
++                    { recording ? strings.stop : strings.start }
++                </Text>
++            </View>
++        </TouchableHighlight>
++    );
++};
++
++const styles = StyleSheet.create({
++    button: {
++        borderBottomWidth: StyleSheet.hairlineWidth,
++        borderColor: '#c0c0c0',
++        paddingHorizontal: 16,
++        paddingVertical: 18
++    },
++    content: {
++        alignItems: 'center',
++        flexDirection: 'row',
++        justifyContent: 'center'
++    },
++    stopText: {
++        color: '#c5221f',
++        fontSize: 17,
++        fontWeight: 'bold'
++    },
++    text: {
++        color: '#1a73e8',
++        fontSize: 17,
++        fontWeight: 'bold'
++    }
++});
++
++export default LectureRecorderButton;
+diff --git a/android/sdk/src/main/java/org/jitsi/meet/sdk/LectureRecorderModule.java b/android/sdk/src/main/java/org/jitsi/meet/sdk/LectureRecorderModule.java
+new file mode 100755
+new file mode 100644
+--- /dev/null
++++ b/android/sdk/src/main/java/org/jitsi/meet/sdk/LectureRecorderModule.java
+@@ -0,0 +1,304 @@
++/*
++ * Lecture recorder for Mohamed Mamdouh's build of Jitsi Meet.
++ *
++ * Records the microphone into an .m4a file and publishes it to the public
++ * Downloads/MohamedCalls folder, so it can be found in any file manager and
++ * shared from the app.
++ */
++
++package org.jitsi.meet.sdk;
++
++import android.content.ContentResolver;
++import android.content.ContentValues;
++import android.content.Context;
++import android.content.Intent;
++import android.media.AudioManager;
++import android.media.MediaRecorder;
++import android.net.Uri;
++import android.os.Build;
++import android.os.Environment;
++import android.provider.MediaStore;
++import android.util.Log;
++
++import com.facebook.react.bridge.Arguments;
++import com.facebook.react.bridge.Promise;
++import com.facebook.react.bridge.ReactApplicationContext;
++import com.facebook.react.bridge.ReactContextBaseJavaModule;
++import com.facebook.react.bridge.ReactMethod;
++import com.facebook.react.bridge.WritableMap;
++import com.facebook.react.module.annotations.ReactModule;
++
++import java.io.File;
++import java.io.FileInputStream;
++import java.io.FileOutputStream;
++import java.io.InputStream;
++import java.io.OutputStream;
++import java.text.SimpleDateFormat;
++import java.util.Date;
++import java.util.Locale;
++
++@ReactModule(name = LectureRecorderModule.NAME)
++public class LectureRecorderModule extends ReactContextBaseJavaModule {
++    static final String NAME = "LectureRecorder";
++
++    private static final String TAG = NAME;
++    private static final String FOLDER = "MohamedCalls";
++
++    private MediaRecorder recorder;
++    private File tempFile;
++    private Uri lastUri;
++    private String lastName;
++    private Boolean previousSpeakerphone;
++
++    public LectureRecorderModule(ReactApplicationContext reactContext) {
++        super(reactContext);
++    }
++
++    @Override
++    public String getName() {
++        return NAME;
++    }
++
++    /**
++     * Starts recording the microphone. Speakerphone is forced on so that the
++     * other participants are audible in the room and end up in the recording.
++     */
++    @ReactMethod
++    public void start(Promise promise) {
++        if (recorder != null) {
++            promise.reject("E_ALREADY", "Recording already in progress");
++
++            return;
++        }
++
++        try {
++            Context context = getReactApplicationContext();
++            AudioManager audioManager
++                = (AudioManager) context.getSystemService(Context.AUDIO_SERVICE);
++
++            if (audioManager != null) {
++                previousSpeakerphone = audioManager.isSpeakerphoneOn();
++                audioManager.setSpeakerphoneOn(true);
++            }
++
++            tempFile = new File(
++                context.getCacheDir(),
++                "lecture_" + System.currentTimeMillis() + ".m4a");
++
++            MediaRecorder newRecorder = new MediaRecorder();
++
++            newRecorder.setAudioSource(MediaRecorder.AudioSource.MIC);
++            newRecorder.setOutputFormat(MediaRecorder.OutputFormat.MPEG_4);
++            newRecorder.setAudioEncoder(MediaRecorder.AudioEncoder.AAC);
++            newRecorder.setAudioChannels(1);
++            newRecorder.setAudioSamplingRate(44100);
++            newRecorder.setAudioEncodingBitRate(96000);
++            newRecorder.setOutputFile(tempFile.getAbsolutePath());
++            newRecorder.prepare();
++            newRecorder.start();
++
++            recorder = newRecorder;
++
++            promise.resolve(true);
++        } catch (Exception e) {
++            Log.e(TAG, "Could not start recording", e);
++            releaseRecorder();
++            restoreSpeakerphone();
++            promise.reject("E_START", String.valueOf(e.getMessage()), e);
++        }
++    }
++
++    /**
++     * Stops the recording and publishes it to Downloads.
++     */
++    @ReactMethod
++    public void stop(Promise promise) {
++        if (recorder == null) {
++            promise.reject("E_NOT_RECORDING", "No recording in progress");
++
++            return;
++        }
++
++        try {
++            recorder.stop();
++        } catch (RuntimeException e) {
++
++            // stop() throws when the recording was too short to contain audio.
++            Log.e(TAG, "Recording stopped with an error", e);
++        }
++
++        releaseRecorder();
++        restoreSpeakerphone();
++
++        try {
++            promise.resolve(publish());
++        } catch (Exception e) {
++            Log.e(TAG, "Could not save the recording", e);
++            promise.reject("E_SAVE", String.valueOf(e.getMessage()), e);
++        }
++    }
++
++    /**
++     * Opens the Android share sheet for the last recording.
++     */
++    @ReactMethod
++    public void share(Promise promise) {
++        if (lastUri == null) {
++            promise.reject("E_NOTHING", "No recording to share");
++
++            return;
++        }
++
++        try {
++            Intent intent = new Intent(Intent.ACTION_SEND);
++
++            intent.setType("audio/mp4");
++            intent.putExtra(Intent.EXTRA_STREAM, lastUri);
++            intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
++
++            if (getCurrentActivity() != null) {
++                getCurrentActivity().startActivity(Intent.createChooser(intent, lastName));
++            } else {
++                intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
++                getReactApplicationContext().startActivity(Intent.createChooser(intent, lastName));
++            }
++
++            promise.resolve(true);
++        } catch (Exception e) {
++            promise.reject("E_SHARE", String.valueOf(e.getMessage()), e);
++        }
++    }
++
++    /**
++     * Tells the JavaScript side whether a recording is running.
++     */
++    @ReactMethod
++    public void isRecording(Promise promise) {
++        promise.resolve(recorder != null);
++    }
++
++    private void releaseRecorder() {
++        if (recorder != null) {
++            try {
++                recorder.reset();
++            } catch (Exception e) {
++                // ignore
++            }
++            try {
++                recorder.release();
++            } catch (Exception e) {
++                // ignore
++            }
++            recorder = null;
++        }
++    }
++
++    private void restoreSpeakerphone() {
++        if (previousSpeakerphone == null) {
++            return;
++        }
++
++        try {
++            AudioManager audioManager = (AudioManager) getReactApplicationContext()
++                .getSystemService(Context.AUDIO_SERVICE);
++
++            if (audioManager != null) {
++                audioManager.setSpeakerphoneOn(previousSpeakerphone);
++            }
++        } catch (Exception e) {
++            // ignore
++        }
++
++        previousSpeakerphone = null;
++    }
++
++    /**
++     * Copies the finished file into the public Downloads folder and returns the
++     * file name, the uri and a human readable location.
++     */
++    private WritableMap publish() throws Exception {
++        Context context = getReactApplicationContext();
++        String stamp = new SimpleDateFormat("yyyy-MM-dd-HH-mm", Locale.US).format(new Date());
++        String name = "lecture-" + stamp + ".m4a";
++        WritableMap result = Arguments.createMap();
++
++        result.putString("name", name);
++
++        if (tempFile == null || !tempFile.exists() || tempFile.length() == 0) {
++            throw new Exception("The recording file is empty");
++        }
++
++        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
++            ContentResolver resolver = context.getContentResolver();
++            ContentValues values = new ContentValues();
++
++            values.put(MediaStore.Audio.Media.DISPLAY_NAME, name);
++            values.put(MediaStore.Audio.Media.MIME_TYPE, "audio/mp4");
++            values.put(
++                MediaStore.Audio.Media.RELATIVE_PATH,
++                Environment.DIRECTORY_DOWNLOADS + "/" + FOLDER);
++            values.put(MediaStore.Audio.Media.IS_PENDING, 1);
++
++            Uri uri = resolver.insert(MediaStore.Audio.Media.EXTERNAL_CONTENT_URI, values);
++
++            if (uri == null) {
++                throw new Exception("Could not create the file in Downloads");
++            }
++
++            try (InputStream in = new FileInputStream(tempFile);
++                 OutputStream out = resolver.openOutputStream(uri)) {
++                if (out == null) {
++                    throw new Exception("Could not open the recording file for writing");
++                }
++                byte[] buffer = new byte[64 * 1024];
++                int read;
++
++                while ((read = in.read(buffer)) > 0) {
++                    out.write(buffer, 0, read);
++                }
++            }
++
++            values.clear();
++            values.put(MediaStore.Audio.Media.IS_PENDING, 0);
++            resolver.update(uri, values, null, null);
++
++            lastUri = uri;
++            lastName = name;
++            result.putString("uri", uri.toString());
++            result.putString("location", "Downloads/" + FOLDER + "/" + name);
++        } else {
++            File dir = new File(
++                context.getExternalFilesDir(Environment.DIRECTORY_MUSIC),
++                FOLDER);
++
++            if (!dir.exists() && !dir.mkdirs()) {
++                throw new Exception("Could not create the recordings folder");
++            }
++
++            File target = new File(dir, name);
++
++            try (InputStream in = new FileInputStream(tempFile);
++                 OutputStream out = new FileOutputStream(target)) {
++                byte[] buffer = new byte[64 * 1024];
++                int read;
++
++                while ((read = in.read(buffer)) > 0) {
++                    out.write(buffer, 0, read);
++                }
++            }
++
++            lastUri = Uri.fromFile(target);
++            lastName = name;
++            result.putString("uri", lastUri.toString());
++            result.putString("location", target.getAbsolutePath());
++        }
++
++        // The temporary copy is not needed anymore.
++        if (tempFile != null && tempFile.exists()) {
++            //noinspection ResultOfMethodCallIgnored
++            tempFile.delete();
++        }
++
++        return result;
++    }
++}
+diff --git a/android/app/src/main/res/values/strings.xml b/android/app/src/main/res/values/strings.xml
+old mode 100644
+new mode 100755
+index bd12652..58bf56f
+--- a/android/app/src/main/res/values/strings.xml
++++ b/android/app/src/main/res/values/strings.xml
+@@ -1,5 +1,5 @@
+ <resources>
+-    <string name="app_name">Jitsi Meet</string>
++    <string name="app_name">مكالمات محمد</string>
+     <string name="restriction_server_url_description">URL of Jitsi Meet server instance to connect to</string>
+     <string name="restriction_server_url_title">Server URL</string>
+ </resources>
+diff --git a/react/features/settings/components/native/SettingsView.tsx b/react/features/settings/components/native/SettingsView.tsx
+old mode 100644
+new mode 100755
+index 48428e1..7db93fd
+--- a/react/features/settings/components/native/SettingsView.tsx
++++ b/react/features/settings/components/native/SettingsView.tsx
+@@ -23,6 +23,8 @@ import { screen } from '../../../mobile/navigation/routes';
+ import { shouldShowModeratorSettings } from '../../functions.native';
+ 
+ import AdvancedSection from './AdvancedSection';
++import DeveloperSection from './DeveloperSection';
++import MeetToolsSection from './MeetToolsSection';
+ import ConferenceSection from './ConferenceSection';
+ import GeneralSection from './GeneralSection';
+ import LinksSection from './LinksSection';
+@@ -101,6 +103,10 @@ const SettingsView = ({ isInWelcomePage }: IProps) => {
+                 <AdvancedSection />
+                 <Divider style = { styles.fieldSeparator as ViewStyle } />
+                 <LinksSection />
++                <Divider style = { styles.fieldSeparator as ViewStyle } />
++                <MeetToolsSection />
++                <Divider style = { styles.fieldSeparator as ViewStyle } />
++                <DeveloperSection />
+             </ScrollView>
+         </JitsiScreen>
+     );
+diff --git a/react/features/toolbox/components/native/OverflowMenu.tsx b/react/features/toolbox/components/native/OverflowMenu.tsx
+old mode 100644
+new mode 100755
+index f4ded85..345126a
+--- a/react/features/toolbox/components/native/OverflowMenu.tsx
++++ b/react/features/toolbox/components/native/OverflowMenu.tsx
+@@ -9,6 +9,7 @@ import { hideSheet } from '../../../base/dialog/actions';
+ import BottomSheet from '../../../base/dialog/components/native/BottomSheet';
+ import { bottomSheetStyles } from '../../../base/dialog/components/native/styles';
+ import SettingsButton from '../../../base/settings/components/native/SettingsButton';
++import LectureRecorderButton from '../../../lecture-recording/components/native/LectureRecorderButton';
+ import BreakoutRoomsButton
+     from '../../../breakout-rooms/components/native/BreakoutRoomsButton';
+ import CustomPanelButton from '../../../custom-panel/components/native/CustomPanelButton';
+@@ -156,6 +157,7 @@ class OverflowMenu extends PureComponent<IProps, IState> {
+         return (
+             <BottomSheet
+                 renderFooter = { this._renderReactionMenu }>
++                <LectureRecorderButton afterClick = { this._onCancel } />
+                 <OpenCarmodeButton { ...topButtonProps } />
+                 <LowBandwidthModeButton { ...buttonProps } />
+                 { this._renderRaiseHandButton(buttonProps) }
+diff --git a/android/sdk/src/main/java/org/jitsi/meet/sdk/ReactHostHolder.java b/android/sdk/src/main/java/org/jitsi/meet/sdk/ReactHostHolder.java
+old mode 100644
+new mode 100755
+index 876077d..7350fda
+--- a/android/sdk/src/main/java/org/jitsi/meet/sdk/ReactHostHolder.java
++++ b/android/sdk/src/main/java/org/jitsi/meet/sdk/ReactHostHolder.java
+@@ -70,6 +70,7 @@ class ReactHostHolder {
+                 new AudioModeModule(reactContext),
+                 new DropboxModule(reactContext),
+                 new ExternalAPIModule(reactContext),
++                new LectureRecorderModule(reactContext),
+                 new LocaleDetector(reactContext),
+                 new LogBridgeModule(reactContext),
+                 new PictureInPictureModule(reactContext),
+diff --git a/react/features/base/settings/constants.ts b/react/features/base/settings/constants.ts
+old mode 100644
+new mode 100755
+index 2cbd65d..de2e932
+--- a/react/features/base/settings/constants.ts
++++ b/react/features/base/settings/constants.ts
+@@ -1,4 +1,4 @@
+ /**
+  * The default server URL to open if no other was specified.
+  */
+-export const DEFAULT_SERVER_URL = 'https://meet.jit.si';
++export const DEFAULT_SERVER_URL = 'https://framatalk.org';
+diff --git a/react/features/base/known-domains/reducer.ts b/react/features/base/known-domains/reducer.ts
+index 2881295..d303d29 100755
+--- a/react/features/base/known-domains/reducer.ts
++++ b/react/features/base/known-domains/reducer.ts
+@@ -14,6 +14,7 @@ import { ADD_KNOWN_DOMAINS } from './actionTypes';
+  * out of the Android manifest.
+  */
+ export const DEFAULT_STATE = [
++    'framatalk.org',
+     'alpha.jitsi.net',
+     'beta.meet.jit.si',
+     'meet.jit.si',
+diff --git a/android/app/src/main/AndroidManifest.xml b/android/app/src/main/AndroidManifest.xml
+old mode 100644
+new mode 100755
+index 26dea7b..77cf26e
+--- a/android/app/src/main/AndroidManifest.xml
++++ b/android/app/src/main/AndroidManifest.xml
+@@ -33,6 +33,7 @@
+         <data android:host="alpha.jitsi.net" android:scheme="https" />
+         <data android:host="beta.meet.jit.si" android:scheme="https" />
+         <data android:host="meet.jit.si" android:scheme="https" />
++        <data android:host="framatalk.org" android:scheme="https" />
+       </intent-filter>
+       <intent-filter>
+         <action android:name="android.intent.action.VIEW" />
