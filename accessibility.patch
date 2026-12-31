@@ -1,0 +1,646 @@
+diff --git a/android/app/build.gradle b/android/app/build.gradle
+index a83ba38..fa2a510 100644
+--- a/android/app/build.gradle
++++ b/android/app/build.gradle
+@@ -18,7 +18,8 @@ android {
+     buildToolsVersion rootProject.ext.buildToolsVersion
+ 
+     defaultConfig {
+-        applicationId 'org.jitsi.meet'
++        // Mohamed Mamdouh's own app id.
++        applicationId 'com.mohamed.mamdouh.meet'
+         versionCode vcode
+         versionName project.appVersion
+ 
+@@ -26,7 +27,7 @@ android {
+         targetSdkVersion rootProject.ext.targetSdkVersion
+ 
+         ndk {
+-            abiFilters 'armeabi-v7a', 'arm64-v8a', 'x86', 'x86_64'
++            abiFilters 'arm64-v8a'
+         }
+ 
+         externalNativeBuild {
+@@ -54,9 +55,11 @@ android {
+             applicationIdSuffix ".debug"
+         }
+         release {
+-            // Uncomment the following line for signing a test release build.
+-            // signingConfig signingConfigs.debug
+-            minifyEnabled true
++            // Personal accessibility build: sign with the debug keystore so the
++            // APK installs on a device without a release key, and skip R8 so the
++            // JS bridge and the accessibility middleware are never stripped.
++            signingConfig signingConfigs.debug
++            minifyEnabled false
+             proguardFiles getDefaultProguardFile('proguard-android.txt'), 'proguard-rules-release.pro'
+             buildConfigField "boolean", "GOOGLE_SERVICES_ENABLED", "${googleServicesEnabled}"
+             buildConfigField "boolean", "LIBRE_BUILD", "${rootProject.ext.libreBuild}"
+diff --git a/react/features/app/middlewares.native.ts b/react/features/app/middlewares.native.ts
+index cc9f817..7fbf1e9 100644
+--- a/react/features/app/middlewares.native.ts
++++ b/react/features/app/middlewares.native.ts
+@@ -1,3 +1,4 @@
++import '../base/accessibility/middleware.native';
+ import '../base/config/middleware';
+ import '../custom-panel/middleware.native';
+ import '../dynamic-branding/middleware';
+diff --git a/react/features/base/accessibility/middleware.native.ts b/react/features/base/accessibility/middleware.native.ts
+new file mode 100755
+new file mode 100644
+--- /dev/null
++++ b/react/features/base/accessibility/middleware.native.ts
+@@ -0,0 +1,244 @@
++import i18next from 'i18next';
++import { AccessibilityInfo } from 'react-native';
++
++import { ADD_MESSAGE } from '../../chat/actionTypes';
++import { KNOCKING_PARTICIPANT_ARRIVED_OR_UPDATED, SET_KNOCKING_STATE } from '../../lobby/actionTypes';
++import { SET_AUDIO_MUTED, SET_VIDEO_MUTED } from '../media/actionTypes';
++import { PARTICIPANT_JOINED, PARTICIPANT_LEFT } from '../participants/actionTypes';
++import MiddlewareRegistry from '../redux/MiddlewareRegistry';
++import { TRACK_ADDED, TRACK_REMOVED } from '../tracks/actionTypes';
++
++/**
++ * Spoken announcements for screen reader users (TalkBack / VoiceOver).
++ *
++ * Jitsi Meet's native app has no live announcements, so a blind participant
++ * cannot tell when somebody joins, leaves, mutes, shares their screen or sends
++ * a chat message. This middleware turns those events into TalkBack
++ * announcements in the language the app is currently using.
++ */
++const STRINGS: Record<string, Record<string, string>> = {
++    ar: {
++        camOff: 'الكاميرا مقفولة',
++        camOn: 'الكاميرا شغالة',
++        joined: 'انضم {name} للاجتماع',
++        knock: 'فيه طلب انضمام جديد: {name}',
++        knocking: 'في انتظار موافقة اللي بدأ الاجتماع',
++        left: 'خرج {name} من الاجتماع',
++        micMuted: 'الميكروفون مكتوم',
++        micUnmuted: 'الميكروفون شغال',
++        newMessage: 'رسالة جديدة من {name}',
++        sharing: '{name} بيشارك الشاشة',
++        sharingStopped: 'مشاركة الشاشة وقفت',
++        someone: 'مشارك'
++    },
++    en: {
++        camOff: 'Camera off',
++        camOn: 'Camera on',
++        joined: '{name} joined the meeting',
++        knock: 'Join request from {name}',
++        knocking: 'Waiting for the host to let you in',
++        left: '{name} left the meeting',
++        micMuted: 'Microphone muted',
++        micUnmuted: 'Microphone unmuted',
++        newMessage: 'New message from {name}',
++        sharing: '{name} is sharing their screen',
++        sharingStopped: 'Screen sharing stopped',
++        someone: 'A participant'
++    },
++    fr: {
++        camOff: 'Caméra désactivée',
++        camOn: 'Caméra activée',
++        joined: '{name} a rejoint la réunion',
++        knock: 'Demande d’adhésion de {name}',
++        knocking: 'En attente de l’hôte',
++        left: '{name} a quitté la réunion',
++        micMuted: 'Microphone coupé',
++        micUnmuted: 'Microphone activé',
++        newMessage: 'Nouveau message de {name}',
++        sharing: '{name} partage son écran',
++        sharingStopped: 'Le partage d’écran est terminé',
++        someone: 'Un participant'
++    }
++};
++
++let _lastText = '';
++let _lastTime = 0;
++
++/**
++ * Returns the announcement strings for the current app language.
++ *
++ * @returns {Object}
++ */
++function _getStrings() {
++    const language = (i18next.language || 'en').toLowerCase().substring(0, 2);
++
++    return STRINGS[language] || STRINGS.en;
++}
++
++/**
++ * Replaces the {name} placeholder.
++ *
++ * @param {string} template - The template.
++ * @param {string} name - The participant name.
++ * @returns {string}
++ */
++function _format(template: string, name: string) {
++    return template.replace('{name}', name);
++}
++
++/**
++ * Speaks a short announcement, ignoring an immediate repeat of the same text.
++ *
++ * @param {string} text - What to announce.
++ * @returns {void}
++ */
++function _announce(text: string) {
++    if (!text) {
++        return;
++    }
++
++    const now = Date.now();
++
++    if (text === _lastText && now - _lastTime < 1500) {
++        return;
++    }
++
++    _lastText = text;
++    _lastTime = now;
++
++    try {
++        AccessibilityInfo.announceForAccessibility(text);
++    } catch (e) {
++        // Never let an announcement break the meeting.
++    }
++}
++
++/**
++ * Resolves a participant's display name from the redux state.
++ *
++ * @param {Object} state - The redux state.
++ * @param {string} id - The participant id.
++ * @param {Object} participant - A participant object, when the action has one.
++ * @returns {string}
++ */
++function _getParticipantName(state: any, id?: string, participant?: any) {
++    const strings = _getStrings();
++    const candidates = [];
++
++    if (participant) {
++        candidates.push(participant);
++    }
++
++    const participants = state['features/base/participants'] || {};
++    const remote = participants.remote || [];
++
++    if (id && remote.length) {
++        const found = remote.find((p: any) => p && p.id === id);
++
++        if (found) {
++            candidates.push(found);
++        }
++    }
++
++    if (id && participants.local && participants.local.id === id) {
++        candidates.push(participants.local);
++    }
++
++    for (const candidate of candidates) {
++        if (candidate && (candidate.name || candidate.displayName)) {
++            return candidate.name || candidate.displayName;
++        }
++    }
++
++    return strings.someone;
++}
++
++/**
++ * Turns a redux action into an announcement.
++ *
++ * @param {Object} action - The redux action.
++ * @param {Object} state - The redux state after the action was reduced.
++ * @returns {void}
++ */
++function _announceForAction(action: any, state: any) {
++    const strings = _getStrings();
++
++    switch (action.type) {
++    case PARTICIPANT_JOINED: {
++        const participant = action.participant;
++
++        if (participant && !participant.local && !participant.fakeParticipant) {
++            _announce(_format(strings.joined, _getParticipantName(state, participant.id, participant)));
++        }
++        break;
++    }
++    case PARTICIPANT_LEFT: {
++        const participant = action.participant;
++
++        if (participant && !participant.local) {
++            _announce(_format(strings.left, _getParticipantName(state, participant.id, participant)));
++        }
++        break;
++    }
++    case KNOCKING_PARTICIPANT_ARRIVED_OR_UPDATED: {
++        const knocking = action.participant || {};
++
++        _announce(_format(strings.knock, knocking.name || strings.someone));
++        break;
++    }
++    case SET_KNOCKING_STATE:
++        if (action.knocking) {
++            _announce(strings.knocking);
++        }
++        break;
++    case SET_AUDIO_MUTED:
++        _announce(action.muted ? strings.micMuted : strings.micUnmuted);
++        break;
++    case SET_VIDEO_MUTED:
++        _announce(action.muted ? strings.camOff : strings.camOn);
++        break;
++    case TRACK_ADDED: {
++        const track = action.track;
++
++        if (track && !track.local && track.videoType === 'desktop') {
++            _announce(_format(strings.sharing, _getParticipantName(state, track.participantId)));
++        }
++        break;
++    }
++    case TRACK_REMOVED: {
++        const track = action.track;
++
++        if (track && !track.local && track.videoType === 'desktop') {
++            _announce(strings.sharingStopped);
++        }
++        break;
++    }
++    case ADD_MESSAGE: {
++        const message = action.message;
++
++        if (message && message.message) {
++            const local = (state['features/base/participants'] || {}).local;
++            const sender = message.displayName || strings.someone;
++
++            // Skip our own messages coming back from the conference.
++            if (local && local.name && local.name === sender) {
++                break;
++            }
++            _announce(_format(strings.newMessage, sender));
++        }
++        break;
++    }
++    }
++}
++
++MiddlewareRegistry.register(({ getState }) => next => action => {
++    const result = next(action);
++
++    try {
++        _announceForAction(action, getState());
++    } catch (e) {
++        // Announcements must never break the app.
++    }
++
++    return result;
++});
+diff --git a/react/features/settings/components/native/DeveloperSection.tsx b/react/features/settings/components/native/DeveloperSection.tsx
+new file mode 100755
+new file mode 100644
+--- /dev/null
++++ b/react/features/settings/components/native/DeveloperSection.tsx
+@@ -0,0 +1,118 @@
++import React, { useCallback } from 'react';
++import { Linking, StyleSheet, Text, TouchableHighlight, View } from 'react-native';
++
++import i18next from '../../../base/i18n/i18next';
++
++/**
++ * WhatsApp group of the app's developer.
++ */
++const DEVELOPER_GROUP_URL = 'https://chat.whatsapp.com/GTo8RRlH9JD0DibbkBCNIt';
++
++/**
++ * Strings for the developer section, in the languages this build ships.
++ */
++const STRINGS: Record<string, Record<string, string>> = {
++    ar: {
++        developer: 'المطور: محمد ممدوح',
++        group: 'جروب المطور على واتساب',
++        groupHint: 'بيفتح واتساب على جروب المطور',
++        title: 'المطور'
++    },
++    en: {
++        developer: 'Developer: Mohamed Mamdouh',
++        group: 'Developer group on WhatsApp',
++        groupHint: 'Opens WhatsApp on the developer group',
++        title: 'Developer'
++    },
++    fr: {
++        developer: 'Développeur : Mohamed Mamdouh',
++        group: 'Groupe du développeur sur WhatsApp',
++        groupHint: 'Ouvre WhatsApp sur le groupe du développeur',
++        title: 'Développeur'
++    }
++};
++
++/**
++ * Returns the strings for the current app language.
++ *
++ * @returns {Object}
++ */
++function _getStrings() {
++    const language = (i18next.language || 'en').toLowerCase().substring(0, 2);
++
++    return STRINGS[language] || STRINGS.en;
++}
++
++/**
++ * Developer card shown at the bottom of the settings screen: who made the app
++ * and a one tap button that opens the developer's WhatsApp group.
++ *
++ * @returns {React$Element}
++ */
++const DeveloperSection = () => {
++    const strings = _getStrings();
++
++    const onOpenGroup = useCallback(() => {
++        Linking.openURL(DEVELOPER_GROUP_URL)
++            .catch(() => {
++                // Nothing useful to do if no browser / WhatsApp is available.
++            });
++    }, []);
++
++    return (
++        <View style = { styles.container }>
++            <Text
++                accessibilityRole = 'header'
++                style = { styles.title }>
++                { strings.title }
++            </Text>
++            <Text style = { styles.developer }>
++                { strings.developer }
++            </Text>
++            <TouchableHighlight
++                accessibilityHint = { strings.groupHint }
++                accessibilityLabel = { strings.group }
++                accessibilityRole = 'button'
++                onPress = { onOpenGroup }
++                style = { styles.button }
++                underlayColor = '#d0d0d0'>
++                <Text style = { styles.buttonText }>
++                    { strings.group }
++                </Text>
++            </TouchableHighlight>
++        </View>
++    );
++};
++
++const styles = StyleSheet.create({
++    button: {
++        alignItems: 'center',
++        borderRadius: 8,
++        borderWidth: 1,
++        borderColor: '#1a73e8',
++        marginTop: 8,
++        paddingHorizontal: 12,
++        paddingVertical: 14
++    },
++    buttonText: {
++        color: '#1a73e8',
++        fontSize: 16,
++        fontWeight: 'bold'
++    },
++    container: {
++        paddingHorizontal: 16,
++        paddingVertical: 12
++    },
++    developer: {
++        fontSize: 16,
++        marginBottom: 4,
++        marginTop: 4
++    },
++    title: {
++        fontSize: 14,
++        fontWeight: 'bold',
++        opacity: 0.7
++    }
++});
++
++export default DeveloperSection;
+diff --git a/react/features/settings/components/native/MeetToolsSection.tsx b/react/features/settings/components/native/MeetToolsSection.tsx
+new file mode 100755
+new file mode 100644
+--- /dev/null
++++ b/react/features/settings/components/native/MeetToolsSection.tsx
+@@ -0,0 +1,180 @@
++import React, { useCallback } from 'react';
++import { Share, StyleSheet, Text, TouchableHighlight, View } from 'react-native';
++import { useDispatch, useStore, useSelector } from 'react-redux';
++
++import { IReduxState } from '../../../app/types';
++import { getInviteURL } from '../../../base/connection/functions';
++import i18next from '../../../base/i18n/i18next';
++import { updateSettings } from '../../../base/settings/actions';
++import Switch from '../../../base/ui/components/native/Switch';
++
++/**
++ * Strings for the meeting tools section, in the languages this build ships.
++ */
++const STRINGS: Record<string, Record<string, string>> = {
++    ar: {
++        noiseHint: 'بيقلل صوت الخلفية والوشوشة',
++        noiseOff: 'عزل الضوضاء: مقفول',
++        noiseOn: 'عزل الضوضاء: مفتوح',
++        share: 'مشاركة لينك الاجتماع',
++        shareFailed: 'مقدرتش أطلع لينك الاجتماع',
++        shareHint: 'بيفتح قايمة المشاركة عشان تبعت اللينك لأي حد',
++        title: 'أدوات الاجتماع'
++    },
++    en: {
++        noiseHint: 'Reduces background noise',
++        noiseOff: 'Noise suppression: off',
++        noiseOn: 'Noise suppression: on',
++        share: 'Share meeting link',
++        shareFailed: 'Could not get the meeting link',
++        shareHint: 'Opens the share sheet with the meeting link',
++        title: 'Meeting tools'
++    },
++    fr: {
++        noiseHint: 'Réduit le bruit de fond',
++        noiseOff: 'Suppression du bruit : désactivée',
++        noiseOn: 'Suppression du bruit : activée',
++        share: 'Partager le lien de la réunion',
++        shareFailed: 'Impossible d’obtenir le lien de la réunion',
++        shareHint: 'Ouvre le menu de partage avec le lien de la réunion',
++        title: 'Outils de réunion'
++    }
++};
++
++/**
++ * Returns the strings for the current app language.
++ *
++ * @returns {Object}
++ */
++function _getStrings() {
++    const language = (i18next.language || 'en').toLowerCase().substring(0, 2);
++
++    return STRINGS[language] || STRINGS.en;
++}
++
++/**
++ * Meeting tools for the settings screen: a noise suppression switch that is
++ * applied the next time the microphone track is created, and a one tap share
++ * button for the meeting link.
++ *
++ * @returns {React$Element}
++ */
++const MeetToolsSection = () => {
++    const dispatch = useDispatch();
++    const store = useStore();
++    const strings = _getStrings();
++
++    const userSelectedAudioSettings = useSelector((state: IReduxState) =>
++        state['features/base/settings'].userSelectedAudioSettings);
++
++    // Noise suppression is on unless the user (or the server config) turned it off.
++    const noiseSuppressionOn = userSelectedAudioSettings?.noiseSuppression !== false;
++
++    const onNoiseSuppressionToggled = useCallback((enabled?: boolean) => {
++        dispatch(updateSettings({
++            userSelectedAudioSettings: {
++                ...userSelectedAudioSettings,
++                noiseSuppression: Boolean(enabled)
++            }
++        }));
++    }, [ dispatch, userSelectedAudioSettings ]);
++
++    const onShareLink = useCallback(() => {
++        let url = '';
++
++        try {
++            url = getInviteURL(store.getState());
++        } catch (e) {
++            url = '';
++        }
++
++        if (!url) {
++            return;
++        }
++
++        Share.share({ message: url })
++            .catch(() => {
++                // The user dismissed the share sheet, nothing to do.
++            });
++    }, [ store ]);
++
++    return (
++        <View style = { styles.container }>
++            <Text
++                accessibilityRole = 'header'
++                style = { styles.title }>
++                { strings.title }
++            </Text>
++            <View style = { styles.row }>
++                <View style = { styles.rowText }>
++                    <Text style = { styles.label }>
++                        { noiseSuppressionOn ? strings.noiseOn : strings.noiseOff }
++                    </Text>
++                    <Text style = { styles.hint }>
++                        { strings.noiseHint }
++                    </Text>
++                </View>
++                <Switch
++                    accessibilityLabel = { noiseSuppressionOn ? strings.noiseOn : strings.noiseOff }
++                    checked = { noiseSuppressionOn }
++                    onChange = { onNoiseSuppressionToggled } />
++            </View>
++            <TouchableHighlight
++                accessibilityHint = { strings.shareHint }
++                accessibilityLabel = { strings.share }
++                accessibilityRole = 'button'
++                onPress = { onShareLink }
++                style = { styles.button }
++                underlayColor = '#d0d0d0'>
++                <Text style = { styles.buttonText }>
++                    { strings.share }
++                </Text>
++            </TouchableHighlight>
++        </View>
++    );
++};
++
++const styles = StyleSheet.create({
++    button: {
++        alignItems: 'center',
++        borderColor: '#1a73e8',
++        borderRadius: 8,
++        borderWidth: 1,
++        marginTop: 12,
++        paddingHorizontal: 12,
++        paddingVertical: 14
++    },
++    buttonText: {
++        color: '#1a73e8',
++        fontSize: 16,
++        fontWeight: 'bold'
++    },
++    container: {
++        paddingHorizontal: 16,
++        paddingVertical: 12
++    },
++    hint: {
++        fontSize: 13,
++        opacity: 0.7
++    },
++    label: {
++        fontSize: 16
++    },
++    row: {
++        alignItems: 'center',
++        flexDirection: 'row',
++        justifyContent: 'space-between',
++        marginTop: 8
++    },
++    rowText: {
++        flexShrink: 1,
++        paddingRight: 12
++    },
++    title: {
++        fontSize: 14,
++        fontWeight: 'bold',
++        opacity: 0.7
++    }
++});
++
++export default MeetToolsSection;
+diff --git a/android/app/src/main/res/values/strings.xml b/android/app/src/main/res/values/strings.xml
+old mode 100644
+new mode 100755
+index bd12652..58bf56f
+--- a/android/app/src/main/res/values/strings.xml
++++ b/android/app/src/main/res/values/strings.xml
+@@ -1,5 +1,5 @@
+ <resources>
+-    <string name="app_name">Jitsi Meet</string>
++    <string name="app_name">مكالمات محمد</string>
+     <string name="restriction_server_url_description">URL of Jitsi Meet server instance to connect to</string>
+     <string name="restriction_server_url_title">Server URL</string>
+ </resources>
+diff --git a/react/features/settings/components/native/SettingsView.tsx b/react/features/settings/components/native/SettingsView.tsx
+old mode 100644
+new mode 100755
+index 48428e1..7db93fd
+--- a/react/features/settings/components/native/SettingsView.tsx
++++ b/react/features/settings/components/native/SettingsView.tsx
+@@ -23,6 +23,8 @@ import { screen } from '../../../mobile/navigation/routes';
+ import { shouldShowModeratorSettings } from '../../functions.native';
+ 
+ import AdvancedSection from './AdvancedSection';
++import DeveloperSection from './DeveloperSection';
++import MeetToolsSection from './MeetToolsSection';
+ import ConferenceSection from './ConferenceSection';
+ import GeneralSection from './GeneralSection';
+ import LinksSection from './LinksSection';
+@@ -101,6 +103,10 @@ const SettingsView = ({ isInWelcomePage }: IProps) => {
+                 <AdvancedSection />
+                 <Divider style = { styles.fieldSeparator as ViewStyle } />
+                 <LinksSection />
++                <Divider style = { styles.fieldSeparator as ViewStyle } />
++                <MeetToolsSection />
++                <Divider style = { styles.fieldSeparator as ViewStyle } />
++                <DeveloperSection />
+             </ScrollView>
+         </JitsiScreen>
+     );
