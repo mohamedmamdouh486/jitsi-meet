@@ -42,7 +42,7 @@ jobs:
           npm -v
 
       - name: Apply the accessibility patch
-        run: patch -p1 --forward < a11y/accessibility.patch
+        run: patch -p1 --forward < accessibility.patch
 
       - name: Install JS dependencies
         run: npm install
