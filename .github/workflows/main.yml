@@ -1,0 +1,78 @@
+name: Build accessibility APK
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ master ]
+
+permissions:
+  contents: write
+
+jobs:
+  apk:
+    name: Build Jitsi Meet accessibility APK
+    runs-on: ubuntu-latest
+    timeout-minutes: 240
+    container:
+      image: reactnativecommunity/react-native-android:v18.0
+      volumes:
+        - /usr:/host/usr
+    steps:
+      - name: Free up disk space
+        run: |
+          df -h /
+          rm -rf /host/usr/local/lib/android || true
+          rm -rf /host/usr/local/.ghcup || true
+          rm -rf /host/usr/share/dotnet || true
+          rm -rf /host/usr/share/swift || true
+          df -h /
+
+      - uses: actions/checkout@v4
+
+      - name: Trust the workspace for git
+        run: git config --global --add safe.directory '*'
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: '.nvmrc'
+
+      - name: Node and npm versions
+        run: |
+          node -v
+          npm -v
+
+      - name: Apply the accessibility patches
+        run: |
+          for f in *.patch; do
+            echo "applying $f"
+            patch -p1 --forward < "$f"
+          done
+
+      - name: Install JS dependencies
+        run: npm install
+
+      - name: Build the release APK
+        run: |
+          cd android
+          ./gradlew :app:assembleRelease --no-daemon --stacktrace
+
+      - name: List the APK
+        run: ls -la android/app/build/outputs/apk/release/
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: jitsi-meet-a11y-apk
+          path: android/app/build/outputs/apk/release/*.apk
+          retention-days: 30
+
+      - name: Publish the APK as a release asset
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: a11y-${{ github.run_number }}
+          name: Jitsi Meet accessibility build ${{ github.run_number }}
+          body: |
+            Jitsi Meet built from jitsi/jitsi-meet with accessibility improvements:
+            spoken announcements for screen readers (participant joined/left,
+            microphone and camera state, screen sharing, new chat messages),
+            Arabic, English and French interface, larger installable build.
+          files: android/app/build/outputs/apk/release/*.apk
